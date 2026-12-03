@@ -39,7 +39,7 @@ public class TriageOutputParser {
         }
 
         Matcher fenceMatcher = MARKDOWN_FENCE.matcher(content);
-        if (fenceMatcher.find()) {
+        while (fenceMatcher.find()) {
             String insideFence = fenceMatcher.group(1);
             JsonNode fromFence = tryExtractObject(insideFence);
             if (fromFence != null) {
@@ -67,6 +67,17 @@ public class TriageOutputParser {
     private JsonNode tryExtractObject(String text) {
         if (text == null) {
             return null;
+        }
+        String trimmed = text.trim();
+        if (trimmed.startsWith("[")) {
+            try {
+                JsonNode direct = objectMapper.readTree(trimmed);
+                if (direct != null && !direct.isObject()) {
+                    return null;
+                }
+            } catch (JsonProcessingException ignored) {
+                // Không phải JSON array hợp lệ trọn vẹn, tiếp tục tìm khối '{...}'.
+            }
         }
         int searchFrom = 0;
         while (searchFrom < text.length()) {
