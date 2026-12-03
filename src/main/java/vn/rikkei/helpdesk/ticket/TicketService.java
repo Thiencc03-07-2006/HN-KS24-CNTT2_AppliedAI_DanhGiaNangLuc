@@ -1,7 +1,12 @@
 package vn.rikkei.helpdesk.ticket;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
@@ -23,6 +28,16 @@ public class TicketService {
             "IN_PROGRESS", List.of("RESOLVED"),
             "RESOLVED", List.of("CLOSED", "IN_PROGRESS"),
             "CLOSED", List.of());
+
+    static final Map<String, Integer> SLA_HOURS = Map.of(
+            "URGENT", 4,
+            "HIGH", 24,
+            "MEDIUM", 72,
+            "LOW", 168);
+
+    private static final List<String> ACTIVE_SLA_STATUSES = List.of("OPEN", "IN_PROGRESS");
+    private static final List<String> ALL_STATUSES = List.of("OPEN", "IN_PROGRESS", "RESOLVED", "CLOSED");
+    private static final List<String> ALL_PRIORITIES = List.of("LOW", "MEDIUM", "HIGH", "URGENT");
 
     private final TicketRepository ticketRepository;
 
@@ -71,6 +86,71 @@ public class TicketService {
             t.setResolvedAt(null);
         }
         return TicketResponse.from(t);
+    }
+
+    /** Phân công người xử lý cho ticket đang OPEN hoặc IN_PROGRESS. */
+    public TicketResponse assign(Long id, AssignTicketRequest req) {
+        Ticket t = tim(id);
+        if ("RESOLVED".equals(t.getStatus()) || "CLOSED".equals(t.getStatus())) {
+            throw new BusinessException(HttpStatus.CONFLICT, "INVALID_STATE",
+                    "Không thể phân công yêu cầu đang ở trạng thái " + t.getStatus());
+        }
+        if ("OPEN".equals(t.getStatus())) {
+            t.setStatus("IN_PROGRESS");
+        }
+        t.setAssignee(req.assignee().trim().toLowerCase(Locale.ROOT));
+        return TicketResponse.from(t);
+    }
+
+    /** Trả danh sách ticket đang mở bị trễ SLA, sắp xếp theo mức trễ giảm dần, id tăng dần. */
+    @Transactional(readOnly = true)
+    public List<SlaBreachResponse> getSlaBreaches() {
+        LocalDateTime now = LocalDateTime.now();
+        List<SlaBreachResponse> breaches = new ArrayList<>();
+        for (Ticket t : ticketRepository.findByStatusIn(ACTIVE_SLA_STATUSES)) {
+            Integer sla = SLA_HOURS.get(t.getPriority());
+            if (sla == null || t.getCreatedAt() == null) {
+                continue;
+            }
+            long hoursOpen = Math.floorDiv(Duration.between(t.getCreatedAt(), now).getSeconds(), 3600L);
+            if (hoursOpen > sla) {
+                breaches.add(new SlaBreachResponse(
+                        t.getId(),
+                        t.getSubject(),
+                        t.getPriority(),
+                        t.getStatus(),
+                        t.getCreatedAt(),
+                        hoursOpen,
+                        sla));
+            }
+        }
+        breaches.sort(Comparator
+                .comparingLong((SlaBreachResponse r) -> r.hoursOpen() - r.slaHours())
+                .reversed()
+                .thenComparingLong(SlaBreachResponse::id));
+        return breaches;
+    }
+
+    /** Thống kê tổng số ticket và số lượng theo từng trạng thái, mức ưu tiên. */
+    @Transactional(readOnly = true)
+    public TicketStatsResponse getStats() {
+        long total = ticketRepository.count();
+        Map<String, Long> byStatus = buildCounts(ALL_STATUSES, ticketRepository.countGroupedByStatus());
+        Map<String, Long> byPriority = buildCounts(ALL_PRIORITIES, ticketRepository.countGroupedByPriority());
+        return new TicketStatsResponse(total, byStatus, byPriority);
+    }
+
+    private Map<String, Long> buildCounts(List<String> keys, List<Object[]> rows) {
+        Map<String, Long> counts = new LinkedHashMap<>();
+        for (String key : keys) {
+            counts.put(key, 0L);
+        }
+        for (Object[] row : rows) {
+            if (row[0] instanceof String key && row[1] instanceof Number count) {
+                counts.put(key, count.longValue());
+            }
+        }
+        return counts;
     }
 
     Ticket tim(Long id) {
