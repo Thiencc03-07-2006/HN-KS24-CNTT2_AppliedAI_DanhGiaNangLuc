@@ -11,9 +11,14 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -26,6 +31,8 @@ import vn.rikkei.helpdesk.common.BusinessException;
 public class LlmClient {
 
     private static final Logger log = LoggerFactory.getLogger(LlmClient.class);
+    private static final long MAX_RETRY_AFTER_MILLIS = 3000L;
+    private static final long DEFAULT_429_WAIT_MILLIS = 500L;
 
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
@@ -66,7 +73,7 @@ public class LlmClient {
                 .POST(HttpRequest.BodyPublishers.ofString(requestBody, StandardCharsets.UTF_8))
                 .build();
 
-        HttpResponse<String> response = sendRequest(request);
+        HttpResponse<String> response = sendWithSingle429Retry(request);
         int statusCode = response.statusCode();
         if (statusCode < 200 || statusCode >= 300) {
             log.warn("LLM trả về mã HTTP {}", statusCode);
@@ -75,6 +82,52 @@ public class LlmClient {
         }
 
         return extractAssistantContent(response.body());
+    }
+
+    private HttpResponse<String> sendWithSingle429Retry(HttpRequest request) {
+        HttpResponse<String> response = sendRequest(request);
+        if (response.statusCode() != 429) {
+            return response;
+        }
+        long waitMillis = resolveRetryAfterMillis(response.headers().firstValue("Retry-After"));
+        log.warn("LLM trả về 429, chờ {} ms rồi thử lại một lần", waitMillis);
+        sleepQuietly(waitMillis);
+        return sendRequest(request);
+    }
+
+    static long resolveRetryAfterMillis(Optional<String> retryAfterHeader) {
+        if (retryAfterHeader.isEmpty()) {
+            return DEFAULT_429_WAIT_MILLIS;
+        }
+        String raw = retryAfterHeader.get().trim();
+        if (raw.isEmpty()) {
+            return DEFAULT_429_WAIT_MILLIS;
+        }
+        try {
+            long seconds = Long.parseLong(raw);
+            return Math.min(Math.max(seconds, 0L) * 1000L, MAX_RETRY_AFTER_MILLIS);
+        } catch (NumberFormatException ignored) {
+            try {
+                Instant retryAt = ZonedDateTime.parse(raw, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+                long diff = Duration.between(Instant.now(), retryAt).toMillis();
+                return Math.min(Math.max(diff, 0L), MAX_RETRY_AFTER_MILLIS);
+            } catch (DateTimeParseException ignoredDate) {
+                return DEFAULT_429_WAIT_MILLIS;
+            }
+        }
+    }
+
+    private static void sleepQuietly(long millis) {
+        if (millis <= 0) {
+            return;
+        }
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new BusinessException(HttpStatus.SERVICE_UNAVAILABLE, "AI_UNAVAILABLE",
+                    "Yêu cầu tới dịch vụ AI bị gián đoạn");
+        }
     }
 
     private HttpResponse<String> sendRequest(HttpRequest request) {

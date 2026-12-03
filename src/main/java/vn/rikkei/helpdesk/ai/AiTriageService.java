@@ -1,7 +1,14 @@
 package vn.rikkei.helpdesk.ai;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import vn.rikkei.helpdesk.ai.LlmClient.InvalidModelOutputException;
@@ -29,26 +36,69 @@ public class AiTriageService {
             DANH SÁCH BÀI VIẾT HƯỚNG DẪN (id | nhóm | tiêu đề):
             %s""";
 
+    private static final Duration CACHE_TTL = Duration.ofMinutes(10);
+    private static final int MAX_CACHE_SIZE = 500;
+
+    private record TriageCacheKey(String subject, String body) {
+    }
+
+    private record CacheEntry(TriageResponse response, Instant expiresAt) {
+    }
+
     private final ArticleRepository articleRepository;
     private final LlmClient llmClient;
     private final TriageOutputParser outputParser;
+    private final Clock clock;
+    private final Map<TriageCacheKey, CacheEntry> cache = new ConcurrentHashMap<>();
 
+    @Autowired
     public AiTriageService(
             ArticleRepository articleRepository,
             LlmClient llmClient,
             TriageOutputParser outputParser) {
+        this(articleRepository, llmClient, outputParser, Clock.systemUTC());
+    }
+
+    AiTriageService(
+            ArticleRepository articleRepository,
+            LlmClient llmClient,
+            TriageOutputParser outputParser,
+            Clock clock) {
         this.articleRepository = articleRepository;
         this.llmClient = llmClient;
         this.outputParser = outputParser;
+        this.clock = clock;
     }
 
     public TriageResponse triage(TriageRequest request) {
+        TriageCacheKey cacheKey = buildCacheKey(request);
+        Instant now = clock.instant();
+        CacheEntry cached = cache.get(cacheKey);
+        if (cached != null) {
+            if (now.isBefore(cached.expiresAt())) {
+                return cached.response();
+            }
+            cache.remove(cacheKey, cached);
+        }
+
         List<Article> dbArticles = articleRepository.findAllByOrderByIdAsc();
         String systemPrompt = buildSystemPrompt(dbArticles);
         String userPrompt = buildUserPrompt(request.subject(), request.body());
 
         JsonNode parsedJson = callAndParseWithSingleRetry(systemPrompt, userPrompt);
-        return outputParser.sanitize(parsedJson, dbArticles, llmClient.getModel());
+        TriageResponse response = outputParser.sanitize(parsedJson, dbArticles, llmClient.getModel());
+
+        if (cache.size() >= MAX_CACHE_SIZE) {
+            cache.entrySet().removeIf(entry -> !now.isBefore(entry.getValue().expiresAt()));
+        }
+        cache.put(cacheKey, new CacheEntry(response, now.plus(CACHE_TTL)));
+        return response;
+    }
+
+    private static TriageCacheKey buildCacheKey(TriageRequest request) {
+        return new TriageCacheKey(
+                request.subject().trim().toLowerCase(Locale.ROOT),
+                request.body().trim().toLowerCase(Locale.ROOT));
     }
 
     private JsonNode callAndParseWithSingleRetry(String systemPrompt, String userPrompt) {
